@@ -81,13 +81,20 @@ SKIP_RENAME_EXT = {
 }
 
 
+# 可执行文件/系统库：内部常嵌 ZIP（PyInstaller 等），默认不当作嵌套压缩包拆开
+NO_NESTED_EXTRACT_EXT = {
+    '.exe', '.dll', '.msi', '.sys', '.com', '.ocx', '.cpl', '.scr',
+    '.node', '.so', '.dylib', '.app',
+}
+
+
 # --------------------------------------------------------------------------
 # 分卷命名
 # --------------------------------------------------------------------------
 SPLIT_TAIL_RE = re.compile(
     r'^(?P<base>.+?)'
     r'(?P<tail>\.(?:'
-    r'part0*(?P<pnum>\d{1,3})(?:\.rar)?'
+    r'part0*(?P<pnum>\d{1,3})(?:\.(?:rar|zip|7z))?'
     r'|[zr](?P<znum>\d{2,3})'
     r'|0{2,3}(?P<num>[1-9]\d{0,5})'
     r'))$',
@@ -132,6 +139,52 @@ def list_files(directory):
         return []
 
 
+SKIP_WALK_DIRS = {'_failed_archives', '__pycache__', '$recycle.bin'}
+SKIP_WALK_PREFIX = ('.unzip_shadow', 'unzip_shadow_', '.unzip_carve')
+TEMP_DIR_RE = re.compile(r'_temp_[a-z0-9_]{4,}$', re.IGNORECASE)
+
+
+def walk_files(root, max_depth=8):
+    """递归列出 root 下所有文件，跳过影子/临时/隔离目录。
+
+    分卷被分散到多个子文件夹时（BT/分 P 网盘分享很常见），必须递归才能拼齐。
+    """
+    out = []
+    try:
+        base = os.path.abspath(root)
+    except Exception:
+        return out
+    if not os.path.isdir(base):
+        return out
+    base_depth = base.rstrip(os.sep).count(os.sep)
+    for cur, dirs, files in os.walk(base):
+        depth = cur.rstrip(os.sep).count(os.sep) - base_depth
+        if depth >= max_depth:
+            dirs[:] = []
+        else:
+            keep = []
+            for d in dirs:
+                low = d.lower()
+                if low in SKIP_WALK_DIRS:
+                    continue
+                if low.startswith(SKIP_WALK_PREFIX):
+                    continue
+                if TEMP_DIR_RE.search(d):
+                    continue
+                keep.append(d)
+            dirs[:] = keep
+        for f in files:
+            out.append(os.path.join(cur, f))
+    return out
+
+
+def normalize_part_indices(members):
+    """part000 这种 0 起始编号平移成 1 起始，方便按 .001/.002 建影子目录。"""
+    if members and 0 in members:
+        return {k + 1: v for k, v in members.items()}
+    return members
+
+
 def safe_size(path):
     try:
         return os.path.getsize(path)
@@ -165,9 +218,11 @@ def name_key_for_unknown(path):
     )
 
 
-def _named_groups(directory):
+def _named_groups(source):
+    """source 可以是目录，也可以是文件列表。返回 {基名小写: {编号: 路径}}。"""
+    files = list_files(source) if isinstance(source, str) else list(source)
     groups = {}
-    for p in list_files(directory):
+    for p in files:
         info = parse_split_name(os.path.basename(p))
         if info:
             base, idx, _kind = info
@@ -175,7 +230,7 @@ def _named_groups(directory):
     return groups
 
 
-def _attach_missing_first(directory, base_lower, members, taken):
+def _attach_missing_first(directory, base_lower, members, taken, files=None):
     """缺第一卷时，把伪装成其它后缀的第一卷找出来补进去。
 
     线索 a：去掉最后一个扩展名后等于分卷基名（a.jpg -> a.002…）
@@ -184,7 +239,7 @@ def _attach_missing_first(directory, base_lower, members, taken):
     if 1 in members:
         return members
     grouped = set(taken) | {p for p in members.values()}
-    all_files = list_files(directory)
+    all_files = list(files) if files is not None else list_files(directory)
 
     cands = []
     for p in all_files:
@@ -206,13 +261,11 @@ def _attach_missing_first(directory, base_lower, members, taken):
     return members
 
 
-def collect_split_group(anchor_path):
-    """判断 anchor 是否属于某个分卷集合；返回 [(index, path)] 或 None。"""
-    anchor = os.path.abspath(anchor_path)
-    if not os.path.isfile(anchor):
-        return None
-    directory, filename = os.path.dirname(anchor), os.path.basename(anchor)
-    groups = _named_groups(directory)
+def _group_from_files(files, anchor, allow_unknown=True):
+    """在一批文件里，找出包含 anchor 的分卷集合。返回 [(idx, path)] 或 None。"""
+    directory = os.path.dirname(anchor)
+    filename = os.path.basename(anchor)
+    groups = _named_groups(files)
     all_grouped = {p for mem in groups.values() for p in mem.values()}
     anchor_is_archive = bool(sniff_archive(anchor))
 
@@ -225,70 +278,104 @@ def collect_split_group(anchor_path):
     if info:  # 情形 1：自己带分卷编号
         base_lower = info[0].lower()
         members = dict(groups.get(base_lower, {}))
-        members[info[1]] = anchor
-        members = _attach_missing_first(directory, base_lower, members, all_grouped)
+        if anchor not in members.values():
+            members[info[1]] = anchor
+        members = normalize_part_indices(members)
+        members = _attach_missing_first(directory, base_lower, members,
+                                        all_grouped, files)
         result = _finish(members)
         if result:
             return result
 
     stem = os.path.splitext(filename)[0].lower()
     if stem in groups:  # 情形 2：同基名分卷存在，自己是缺号那卷
-        members = dict(groups[stem])
+        members = normalize_part_indices(dict(groups[stem]))
         members[1] = anchor
-        result = _finish(_attach_missing_first(directory, stem, members, all_grouped))
+        result = _finish(_attach_missing_first(directory, stem, members,
+                                               all_grouped, files))
         if result:
             return result
 
-    if not anchor_is_archive:
-        return None
+    if anchor_is_archive:
+        anchor_size = safe_size(anchor)
 
-    anchor_size = safe_size(anchor)
+        # 情形 3：自己是某个"缺第一卷"的分卷组的第一卷（名字完全不同）
+        for base_lower, mem in groups.items():
+            if 1 in mem or not mem:
+                continue
+            if size_compatible(anchor_size, {safe_size(p) for p in mem.values()}):
+                members = dict(mem)
+                members[1] = anchor
+                members = normalize_part_indices(members)
+                result = _finish(members)
+                if result:
+                    return result
 
-    # 情形 3：自己是某个“缺第一卷”的分卷组的第一卷（名字完全不同）
-    for base_lower, mem in groups.items():
-        if 1 in mem or not mem:
-            continue
-        if size_compatible(anchor_size, {safe_size(p) for p in mem.values()}):
-            members = dict(mem)
-            members[1] = anchor
-            result = _finish(members)
-            if result:
-                return result
+        # 情形 4：全部卷被改成任意后缀，自己是唯一带压缩头的文件
+        if allow_unknown and anchor_size > 0:
+            cands = []
+            for p in files:
+                if p == anchor or p in all_grouped:
+                    continue
+                size = safe_size(p)
+                if size < 512 or size > anchor_size:
+                    continue
+                if sniff_archive(p):
+                    continue
+                cands.append(p)
+            if cands:
+                cands.sort(key=name_key_for_unknown)
+                members = {1: anchor}
+                for idx, p in enumerate(cands, start=2):
+                    members[idx] = p
+                return sorted(members.items())
+    return None
 
-    # 情形 4：全部卷被改成任意后缀，自己是唯一带压缩头的文件
-    if anchor_size <= 0:
+
+def collect_split_group(anchor_path, max_up=3):
+    """判断 anchor 是否属于某个分卷集合；返回 [(index, path)] 或 None。
+
+    分卷被拆到多个子文件夹时（分 P 分享、解压后多层目录），本目录里只看得到
+    一部分卷。这里从本目录开始逐级向上找（最多 max_up 级），取包含卷数最多
+    的那一组；只有当本目录内确实存在分卷迹象时才会向上扩展，避免无谓的全盘遍历。
+    """
+    anchor = os.path.abspath(anchor_path)
+    if not os.path.isfile(anchor):
         return None
-    cands = []
-    for p in list_files(directory):
-        if p == anchor or p in all_grouped:
-            continue
-        size = safe_size(p)
-        if size < 512 or size > anchor_size:
-            continue
-        if sniff_archive(p):
-            continue
-        cands.append(p)
-    if not cands:
-        return None
-    cands.sort(key=name_key_for_unknown)
-    members = {1: anchor}
-    for idx, p in enumerate(cands, start=2):
-        members[idx] = p
-    return sorted(members.items())
+    directory = os.path.dirname(anchor)
+
+    best = None
+    root = directory
+    for level in range(max_up + 1):
+        files = list_files(root) if level == 0 else walk_files(root)
+        cand = _group_from_files(files, anchor, allow_unknown=(level == 0))
+        if cand and (best is None or len(cand) > len(best)):
+            best = cand
+        if level == 0 and best is None:
+            break                       # 本目录连分卷迹象都没有，不必向上找
+        parent = os.path.dirname(root)
+        if not parent or parent == root:
+            break
+        root = parent
+    return best
+
 
 
 def scan_directory_for_sets(directory):
-    """返回 (sets, singles)：sets 为按序分卷集合列表，singles 为其余文件。"""
-    files = list_files(directory)
-    groups = _named_groups(directory)
+    """递归扫描（分卷可以分散在不同子目录）。
+
+    返回 (sets, singles)：sets 为按序分卷集合列表，singles 为其余文件。
+    """
+    files = walk_files(directory)
+    groups = _named_groups(files)
     taken = set()
     sets = []
 
     for base_lower in sorted(groups):
-        members = dict(groups[base_lower])
+        members = normalize_part_indices(dict(groups[base_lower]))
         if not members:
             continue
-        members = _attach_missing_first(directory, base_lower, members, taken)
+        members = _attach_missing_first(directory, base_lower, members, taken, files)
         if len(members) < 2 or 1 not in members:
             continue
         ordered = sorted(members.items())
@@ -298,8 +385,9 @@ def scan_directory_for_sets(directory):
     rest = [p for p in files if p not in taken]
     by_size = {}
     for p in rest:
-        by_size.setdefault(safe_size(p), []).append(p)
-    for size, grp in sorted(by_size.items(), key=lambda kv: -kv[0]):
+        # 只在同一目录内按体积聚组，避免跨目录把无关的同尺寸文件误拼成分卷
+        by_size.setdefault((os.path.dirname(p), safe_size(p)), []).append(p)
+    for (_d, size), grp in sorted(by_size.items(), key=lambda kv: -kv[0][1]):
         if size <= 0 or len(grp) < 2:
             continue
         magics = [p for p in grp if sniff_archive(p)]
@@ -313,6 +401,31 @@ def scan_directory_for_sets(directory):
 
     singles = [p for p in files if p not in taken]
     return sets, singles
+
+
+
+
+def looks_like_archive(path, seven):
+    """判断某个文件是否值得当成压缩包处理（避免对 .txt/.bat 之类刷失败）。"""
+    if os.path.splitext(path)[1].lower() in NO_NESTED_EXTRACT_EXT:
+        return False
+    if sniff_archive(path):
+        return True
+    try:
+        if os.path.getsize(path) < 512:
+            return False
+    except OSError:
+        return False
+    try:
+        r = subprocess.run([seven, 'l', path, '-p'], capture_output=True, text=True,
+                           encoding='utf-8', errors='ignore',
+                           stdin=subprocess.DEVNULL, timeout=30)
+    except Exception:
+        return False
+    out = r.stdout or ''
+    combined = out + (r.stderr or '')
+    return 'Type =' in out or bool(re.search(r'wrong password|encrypted', combined,
+                                            re.IGNORECASE))
 
 
 def build_shadow_dir(members, hint_dir, source_name):
@@ -835,25 +948,34 @@ class Engine:
 
     # ---------- 目录分析 ----------
     def normalize_split_archive_names(self, directory):
-        """暂存区内就地规范化分卷名（安全：只动解压产物）。"""
+        """暂存区内就地规范化分卷名（安全：只动解压产物）。
+
+        只处理「全部卷都在同一目录」的集合；分散在多个子目录的集合
+        留给影子目录硬链接去处理，避免把用户的文件搬来搬去。
+        """
         self.reporter.debug("开始分卷文件名规范化...")
         try:
             sets, _singles = scan_directory_for_sets(directory)
             for members in sets:
                 if len(members) < 2:
                     continue
+                dirs = {os.path.dirname(p) for _i, p in members}
+                if len(dirs) != 1:
+                    continue
+                target_dir = dirs.pop()
                 anchor = members[0][1]
                 info = parse_split_name(os.path.basename(anchor))
                 if info:
                     base = sanitize_base(info[0])
                 else:
-                    base = sanitize_base(os.path.splitext(os.path.basename(anchor))[0], 'recovered')
+                    base = sanitize_base(os.path.splitext(os.path.basename(anchor))[0],
+                                         'recovered')
                 for idx, path in members:
                     current = os.path.basename(path)
                     target = f'{base}.{idx:03d}'
                     if current == target:
                         continue
-                    dst = os.path.join(directory, target)
+                    dst = os.path.join(target_dir, target)
                     if os.path.exists(dst) and os.path.abspath(dst) != os.path.abspath(path):
                         continue
                     try:
@@ -867,12 +989,12 @@ class Engine:
     def detect_and_rename_disguised(self, directory):
         """识别二级（嵌套）压缩包：把伪装了扩展名的包的扩展名改回真实格式。
 
-        返回识别到的数量。Office/ePub/JAR 等本来就是 ZIP 容器的格式会被跳过，
-        分卷（.001/.002…）交给分卷逻辑处理，这里也不动。
+        递归子目录；Office/ePub/JAR 等本来就是 ZIP 容器的格式会被跳过，
+        分卷（.001/.002…/.part000…）交给分卷逻辑处理，这里也不动。
         """
         count = 0
         try:
-            for path in list_files(directory):
+            for path in walk_files(directory):
                 name = os.path.basename(path)
                 if parse_split_name(name):
                     continue
@@ -886,12 +1008,13 @@ class Engine:
                 if not real_ext or ext == real_ext:
                     continue
                 stem = os.path.splitext(name)[0]
+                parent = os.path.dirname(path)
                 target = f"{stem}{real_ext}"
-                dst = os.path.join(directory, target)
+                dst = os.path.join(parent, target)
                 i = 1
                 while os.path.exists(dst):
                     target = f"{stem}_{i}{real_ext}"
-                    dst = os.path.join(directory, target)
+                    dst = os.path.join(parent, target)
                     i += 1
                 try:
                     os.rename(path, dst)
@@ -911,31 +1034,31 @@ class Engine:
         if self.recursive:
             self.detect_and_rename_disguised(directory)
         self.reporter.debug("开始压缩包探测...")
-        new_tasks, processed = [], set()
-        all_files = list_files(directory)
+        new_tasks = []
 
-        split_pattern = re.compile(r'\.(?:part\d{1,3}(?:\.rar)?|[zr]\d{2,3}|00[1-9]\d*)$', re.IGNORECASE)
-        file_groups = {}
-        for f_path in all_files:
-            match = split_pattern.search(f_path)
-            base_name = f_path[:match.start()] if match else os.path.splitext(f_path)[0]
-            file_groups.setdefault(base_name, []).append(f_path)
+        # 分卷：递归扫描，允许同一组卷分散在多个子目录
+        try:
+            sets, singles = scan_directory_for_sets(directory)
+        except Exception as e:
+            self.reporter.warn(f"扫描分卷集合出错: {e}")
+            sets, singles = [], walk_files(directory)
 
-        for base_name, file_list in file_groups.items():
-            parts = [f for f in file_list if split_pattern.search(f)]
-            if not parts:
+        for members in sets:
+            if len(members) < 2:
                 continue
-            first_part_pattern = re.compile(r'\.(?:part0*1(?:\.rar)?|[zr]01|001)$', re.IGNORECASE)
-            entry_point = next((f for f in parts if first_part_pattern.search(f)), None)
-            if entry_point:
-                new_tasks.append({'type': 'split', 'entry_path': entry_point, 'all_parts': parts})
-                processed.update(parts)
-                self.reporter.debug(f"识别出分卷任务: {os.path.basename(entry_point)} "
-                                    f"(共 {len(parts)} 个部分)")
+            entry_point = members[0][1]
+            all_parts = [p for _i, p in members]
+            new_tasks.append({'type': 'split', 'entry_path': entry_point,
+                              'all_parts': all_parts})
+            self.reporter.debug(f"识别出分卷任务: {os.path.basename(entry_point)} "
+                                f"(共 {len(all_parts)} 个部分，递归扫描)")
 
-        remaining = [f for f in all_files if f not in processed]
-        passwords_to_try = [""] + self.passwords
-        for f_path in remaining:
+        passwords_to_try = [""] + list(self.passwords)
+        for f_path in singles:
+            if self._cancelled():
+                break
+            if os.path.splitext(f_path)[1].lower() in NO_NESTED_EXTRACT_EXT:
+                continue    # 可执行文件内部嵌的 ZIP 不拆，避免把游戏/程序目录拆碎
             for password in passwords_to_try:
                 probe = [self.seven, 'l', f_path, f'-p{password}']
                 try:
@@ -1198,6 +1321,8 @@ class Engine:
         for f in singles:
             if self._cancelled():
                 return
+            if not looks_like_archive(f, self.seven):
+                continue
             self.reporter.info(f"独立文件: {os.path.basename(f)}")
             self.process_single_file(f)
 
@@ -1224,6 +1349,8 @@ class Engine:
                     seen.add(key)
                     units.append(members[0][1])
                 for f in singles:
+                    if not looks_like_archive(f, self.seven):
+                        continue
                     units.append(f)
         self._total = max(len(units), 1)
         for i, path in enumerate(units, start=1):
