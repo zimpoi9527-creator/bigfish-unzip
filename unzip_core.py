@@ -417,8 +417,13 @@ def scan_directory_for_sets(directory):
 
 
 def looks_like_archive(path, seven):
-    """判断某个文件是否值得当成压缩包处理（避免对 .txt/.bat 之类刷失败）。"""
-    if os.path.splitext(path)[1].lower() in NO_NESTED_EXTRACT_EXT:
+    """判断某个文件是否值得当成压缩包处理（避免对 .txt/.bat 之类刷失败）。
+
+    .exe/.com 要特殊对待：普通程序 7-Zip 会报 Type = PE，而自解压包
+    (SFX) 会报真实的归档类型，所以这里放行 .exe/.com 让探测来区分。
+    """
+    ext = os.path.splitext(path)[1].lower()
+    if ext in NO_NESTED_EXTRACT_EXT and ext not in (".exe", ".com"):
         return False
     if sniff_archive(path):
         return True
@@ -435,6 +440,9 @@ def looks_like_archive(path, seven):
         return False
     out = r.stdout or ''
     combined = out + (r.stderr or '')
+    m = re.search(r'Type = (\S+)', out)
+    if m and m.group(1).lower() == "pe":
+        return False            # 普通可执行文件，不是压缩包
     return 'Type =' in out or bool(re.search(r'wrong password|encrypted', combined,
                                             re.IGNORECASE))
 
@@ -1073,8 +1081,9 @@ class Engine:
         for f_path in singles:
             if self._cancelled():
                 break
-            if os.path.splitext(f_path)[1].lower() in NO_NESTED_EXTRACT_EXT:
-                continue    # 可执行文件内部嵌的 ZIP 不拆，避免把游戏/程序目录拆碎
+            _ext = os.path.splitext(f_path)[1].lower()
+            if _ext in NO_NESTED_EXTRACT_EXT and _ext not in (".exe", ".com"):
+                continue    # dll/msi 等不拆，避免把程序目录拆碎
             if parse_split_name(os.path.basename(f_path)):
                 # 分卷碎片（本层看不到第 1 卷，说明是跨目录的更大一组），
                 # 不要当独立压缩包去试，留给收尾拼合
@@ -1087,6 +1096,9 @@ class Engine:
                                             stdin=subprocess.DEVNULL, timeout=60,
                                             **NO_WINDOW)
                     combined = (result.stdout or '') + (result.stderr or '')
+                    _tm = re.search(r'Type = (\S+)', result.stdout)
+                    if _tm and _tm.group(1).lower() == "pe":
+                        break      # 普通 PE 可执行文件，不是压缩包
                     if "Type =" in result.stdout:
                         new_tasks.append({'type': 'single', 'path': f_path})
                         self.reporter.debug(f"识别出独立压缩包任务: {os.path.basename(f_path)}")
