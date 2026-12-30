@@ -1518,6 +1518,13 @@ class Engine:
         units, seen = [], set()
         for path in paths:
             if os.path.isfile(path):
+                # 单个文件也要先判断是不是压缩包：.exe 会被 7-Zip 识别成 PE 归档，
+                # 直接当压缩包解会拆出 .text/.rdata 等碎片，勾了"删除压缩包"还会把原文件删掉
+                if (not looks_like_archive(path, self.seven)
+                        and not parse_split_name(os.path.basename(path))):
+                    self.reporter.info(
+                        f"跳过非压缩包文件: {os.path.basename(path)}")
+                    continue
                 group = collect_split_group(path)
                 key = tuple(p for _i, p in group) if group else (os.path.abspath(path),)
                 if key in seen:
