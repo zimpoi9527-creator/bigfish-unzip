@@ -147,7 +147,7 @@ SKIP_WALK_PREFIX = ('.unzip_shadow', 'unzip_shadow_', '.unzip_carve')
 TEMP_DIR_RE = re.compile(r'_temp_[a-z0-9_]{4,}$', re.IGNORECASE)
 
 
-def walk_files(root, max_depth=8):
+def walk_files(root, max_depth=8, limit=None):
     """递归列出 root 下所有文件，跳过影子/临时/隔离目录。
 
     分卷被分散到多个子文件夹时（BT/分 P 网盘分享很常见），必须递归才能拼齐。
@@ -178,6 +178,8 @@ def walk_files(root, max_depth=8):
             dirs[:] = keep
         for f in files:
             out.append(os.path.join(cur, f))
+        if limit is not None and len(out) > limit:
+            break
     return out
 
 
@@ -335,7 +337,7 @@ def _group_from_files(files, anchor, allow_unknown=True):
     return None
 
 
-def collect_split_group(anchor_path, max_up=3):
+def collect_split_group(anchor_path, max_up=2):
     """判断 anchor 是否属于某个分卷集合；返回 [(index, path)] 或 None。
 
     分卷被拆到多个子文件夹时（分 P 分享、解压后多层目录），本目录里只看得到
@@ -350,7 +352,13 @@ def collect_split_group(anchor_path, max_up=3):
     best = None
     root = directory
     for level in range(max_up + 1):
-        files = list_files(root) if level == 0 else walk_files(root)
+        if level == 0:
+            files = list_files(root)
+        else:
+            # 绝不扫盘符根（D:\ 这种），也限制目录规模，避免误把无关文件算进来
+            if os.path.dirname(root) == root:
+                break
+            files = walk_files(root, limit=5000)
         cand = _group_from_files(files, anchor, allow_unknown=(level == 0))
         if cand and (best is None or len(cand) > len(best)):
             best = cand
@@ -1301,11 +1309,13 @@ class Engine:
                             pass
                     # 同一组分卷的重复副本（例如 'xxx (1)' 这种下载重复）一起删掉
                     if base_lower:
+                        sizes = {safe_size(p) for p in used}
                         for other in walk_files(root):
                             if other in used:
                                 continue
                             info2 = parse_split_name(os.path.basename(other))
-                            if info2 and info2[0].lower() == base_lower:
+                            if (info2 and info2[0].lower() == base_lower
+                                    and safe_size(other) in sizes):
                                 try:
                                     os.remove(other)
                                 except OSError:
@@ -1452,7 +1462,13 @@ class Engine:
                         self.reporter.warn("解出内容为空，为安全起见不删除原始压缩包。")
                     else:
                         victims = [p for _i, p in members] if members else [src]
+                        out_abs = (os.path.abspath(self.output_dir)
+                                   + os.sep) if self.output_dir else None
                         for v in victims:
+                            if out_abs and os.path.abspath(v).startswith(out_abs):
+                                continue        # 输出目录里的产物绝不删除
+                            if v != src and not (sniff_archive(v) or looks_like_archive(v, self.seven)):
+                                continue        # 只删真正的压缩包
                             try:
                                 os.remove(v)
                                 self.stats['deleted'] += 1
