@@ -18,7 +18,7 @@ try:
 except Exception:
     DND_OK = False
 
-APP_VERSION = "1.2.6"
+APP_VERSION = "1.2.7"
 APP_TITLE = f"大肥鱼解压 v{APP_VERSION} · 多层伪装包一键解压"
 
 # 布局（和 make_assets.py 的 layout.json 保持一致）
@@ -646,13 +646,10 @@ class App:
         self.stage_text = self.canvas.create_text(rx + 20, ry + 56, anchor="w",
                                                   text="阶段：空闲", font=FONT_SM, fill=MUTED)
 
-        # 进度条
+        # 进度条：轨道固定，填充由 _set_progress 动态重画
         self.bar = (rx + 20, ry + 78, rr - 20, ry + 96)
-        self._round_rect(*self.bar, 9, fill="#e6f1fb", outline="", tags="bar")
-        self.bar_fill = self._round_rect(self.bar[0], self.bar[1], self.bar[0] + 1,
-                                         self.bar[3], 9, fill=ACCENT, outline="", tags="bar")
-        self.canvas.tag_lower(self.bar_fill)
-        self.canvas.tag_raise(self.bar)
+        self.bar_track = self._round_rect(*self.bar, 9, fill="#e6f1fb", outline="",
+                                          tags="bartrack")
 
         # 改名区
         self.canvas.create_text(rx + 20, ry + 120, anchor="w", text="分卷识别 / 改名",
@@ -680,11 +677,11 @@ class App:
         x0, y0, x1, y1 = self.bar
         w = (x1 - x0) * self._pct / 100.0
         self.canvas.delete("barfill")
-        if w > 6:
-            self._round_rect(x0, y0, x0 + max(w, 12), y1, 9, fill=ACCENT,
-                             outline="", tags="barfill")
-            self.canvas.tag_lower("barfill")
-            self.canvas.tag_raise("bar")
+        if self._pct > 0:
+            fill = self._round_rect(x0, y0, x0 + max(w, 12), y1, 9, fill=ACCENT,
+                                    outline="", tags="barfill")
+            # 关键：抬到轨道之上（之前用 tag_lower 会被压到壁纸下面，看不见）
+            self.canvas.tag_raise(fill, self.bar_track)
         self.canvas.itemconfigure(self.pct_text, text=f"{self._pct:.0f}%")
 
     def _render_log(self):

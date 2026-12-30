@@ -832,7 +832,7 @@ class Engine:
                     except Exception:
                         pass
                     break
-                data = proc.stdout.read(2048)
+                data = os.read(proc.stdout.fileno(), 4096)
                 if not data:
                     break
                 chunks.append(data)
