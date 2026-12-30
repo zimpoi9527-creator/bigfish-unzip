@@ -101,6 +101,9 @@ SPLIT_TAIL_RE = re.compile(
     re.IGNORECASE,
 )
 
+CREATE_NO_WINDOW = 0x08000000 if os.name == 'nt' else 0
+NO_WINDOW = {'creationflags': CREATE_NO_WINDOW} if os.name == 'nt' else {}
+
 INVALID_NAME_CHARS = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
 
 
@@ -419,7 +422,7 @@ def looks_like_archive(path, seven):
     try:
         r = subprocess.run([seven, 'l', path, '-p'], capture_output=True, text=True,
                            encoding='utf-8', errors='ignore',
-                           stdin=subprocess.DEVNULL, timeout=30)
+                           stdin=subprocess.DEVNULL, timeout=30, **NO_WINDOW)
     except Exception:
         return False
     out = r.stdout or ''
@@ -813,7 +816,7 @@ class Engine:
         try:
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
                                     stderr=subprocess.STDOUT,
-                                    stdin=subprocess.DEVNULL, bufsize=0)
+                                    stdin=subprocess.DEVNULL, bufsize=0, **NO_WINDOW)
         except FileNotFoundError:
             return None, f"严重错误: 无法找到 7-Zip 程序: {self.seven}"
         except Exception as e:
@@ -888,7 +891,7 @@ class Engine:
             cmd += [src, out_dir + os.sep]
             try:
                 proc = subprocess.run(cmd, capture_output=True,
-                                      stdin=subprocess.DEVNULL, timeout=1800)
+                                      stdin=subprocess.DEVNULL, timeout=1800, **NO_WINDOW)
             except subprocess.TimeoutExpired:
                 return False, 'UnRAR 超时'
             except OSError as exc:
@@ -963,6 +966,11 @@ class Engine:
                 if len(dirs) != 1:
                     continue
                 target_dir = dirs.pop()
+                # 名字已经统一（同一基名 + 连续编号）就不用改名，避免把
+                # part000/part001 改成 .001/.002 后和 md5 清单对不上
+                infos = [parse_split_name(os.path.basename(p)) for _i, p in members]
+                if all(infos) and len({i[0].lower() for i in infos}) == 1:
+                    continue
                 anchor = members[0][1]
                 info = parse_split_name(os.path.basename(anchor))
                 if info:
@@ -1059,12 +1067,17 @@ class Engine:
                 break
             if os.path.splitext(f_path)[1].lower() in NO_NESTED_EXTRACT_EXT:
                 continue    # 可执行文件内部嵌的 ZIP 不拆，避免把游戏/程序目录拆碎
+            if parse_split_name(os.path.basename(f_path)):
+                # 分卷碎片（本层看不到第 1 卷，说明是跨目录的更大一组），
+                # 不要当独立压缩包去试，留给收尾拼合
+                continue
             for password in passwords_to_try:
                 probe = [self.seven, 'l', f_path, f'-p{password}']
                 try:
                     result = subprocess.run(probe, capture_output=True, text=True,
                                             encoding='utf-8', errors='ignore',
-                                            stdin=subprocess.DEVNULL, timeout=60)
+                                            stdin=subprocess.DEVNULL, timeout=60,
+                                            **NO_WINDOW)
                     combined = (result.stdout or '') + (result.stderr or '')
                     if "Type =" in result.stdout:
                         new_tasks.append({'type': 'single', 'path': f_path})
@@ -1094,6 +1107,12 @@ class Engine:
                 continue
             self.reporter.stage("递归解压")
             self.reporter.info(f"正在处理任务: {os.path.basename(entry)}")
+            _before = set()
+            for _r, _d, _f in os.walk(staging_dir):
+                for _x in _d:
+                    _before.add(os.path.join(_r, _x))
+                for _x in _f:
+                    _before.add(os.path.join(_r, _x))
             status, message, _pwd, raw = self.attempt_decompression(entry, staging_dir)
             if status == 'cancelled':
                 break
@@ -1116,6 +1135,32 @@ class Engine:
                         queue.extend(uniq)
                         self.reporter.info(f"分析完毕，发现并添加了 {len(uniq)} 个新任务到队列。")
             else:
+                low_raw = (raw or '').lower()
+                if task.get('type') == 'split' and (
+                        'unexpected end' in low_raw or 'missing volume' in low_raw
+                        or 'cannot find' in low_raw):
+                    # 该组卷可能被分散在别处（例如每个 rar 只装了其中两卷），
+                    # 先不判失败，等所有任务跑完后的「收尾拼合」统一处理
+                    self.reporter.info(
+                        f"分卷不完整，暂留待收尾拼合: {os.path.basename(entry)}")
+                    # 只清掉本次失败尝试新产生的半截产物，别动原本就在的分卷
+                    for _r, _d, _f in os.walk(staging_dir, topdown=False):
+                        for _x in _f:
+                            _p = os.path.join(_r, _x)
+                            if _p not in _before:
+                                try:
+                                    os.remove(_p)
+                                except OSError:
+                                    pass
+                        for _x in _d:
+                            _p = os.path.join(_r, _x)
+                            if _p not in _before:
+                                try:
+                                    if not os.listdir(_p):
+                                        os.rmdir(_p)
+                                except OSError:
+                                    pass
+                    continue
                 fail += 1
                 self.note_failure(entry, raw)
                 failed_dir = os.path.join(staging_dir, '_failed_archives')
@@ -1151,6 +1196,129 @@ class Engine:
                     d = os.path.join(dest_dir, f"{stem} ({i}){ext}")
                     i += 1
             shutil.move(s, d)
+
+    def _collapse_single_child(self, path):
+        """path 里只有一层与自身同名的目录时，把内容提上来（去掉多余嵌套）。"""
+        try:
+            entries = os.listdir(path)
+        except OSError:
+            return False
+        if len(entries) != 1:
+            return False
+        child = os.path.join(path, entries[0])
+        if not os.path.isdir(child):
+            return False
+        if os.path.basename(child).lower() != os.path.basename(path).lower():
+            return False
+        for name in os.listdir(child):
+            dst = os.path.join(path, name)
+            if os.path.exists(dst):
+                continue
+            shutil.move(os.path.join(child, name), dst)
+        try:
+            os.rmdir(child)
+        except OSError:
+            return False
+        return True
+
+    def _cleanup_output_tree(self, root):
+        """清理收尾后的空目录，并折叠同名的多余嵌套层。"""
+        for _ in range(3):
+            changed = False
+            for cur, dirs, files in os.walk(root, topdown=True):
+                base = os.path.basename(cur)
+                if base.startswith('.unzip') or base == '_failed_archives':
+                    dirs[:] = []
+                    continue
+                if files or len(dirs) != 1:
+                    continue
+                child = os.path.join(cur, dirs[0])
+                if os.path.basename(child).lower() == base.lower():
+                    if self._collapse_single_child(cur):
+                        changed = True
+                        dirs[:] = []
+            if not changed:
+                break
+        for cur, _dirs, _files in os.walk(root, topdown=False):
+            base = os.path.basename(cur)
+            if base.startswith('.unzip') or base == '_failed_archives':
+                continue
+            if os.path.abspath(cur) == os.path.abspath(root):
+                continue
+            try:
+                if not os.listdir(cur):
+                    os.rmdir(cur)
+            except OSError:
+                pass
+
+    def consolidate_output_tree(self, root):
+        """收尾整理：把散落在输出目录各处的分卷组拼起来解掉，再清理多余嵌套目录。"""
+        if not os.path.isdir(root):
+            return
+        try:
+            sets, _singles = scan_directory_for_sets(root)
+        except Exception as e:
+            self.reporter.warn(f"收尾扫描出错: {e}")
+            sets = []
+        for members in sets:
+            if self._cancelled():
+                break
+            if len(members) < 2:
+                continue
+            self.reporter.stage("收尾拼合分卷")
+            idxs = sorted(i for i, _p in members)
+            zero_based = any(
+                re.search(r'\.part0+0(?:\.|$)', os.path.basename(p))
+                for _i, p in members)
+            label = (lambda i: f"part{i - 1:03d}") if zero_based else (lambda i: f"{i:03d}")
+            missing = [i for i in range(1, idxs[-1] + 1) if i not in idxs]
+            if missing:
+                self.reporter.error(
+                    "分卷不完整，缺少 " + "、".join(label(m) for m in missing)
+                    + "（对应压缩包没下载或不在同一处），无法拼合。")
+                self.note_failure(members[0][1], "缺少分卷: " + ", ".join(map(str, missing)))
+                continue
+            self.reporter.info(f"发现分散的分卷组（{len(members)} 卷），正在拼合解压…")
+            staging = tempfile.mkdtemp(prefix='.unzip_final_', dir=root)
+            shadow = None
+            try:
+                shadow, entry = build_shadow_dir(members, root,
+                                                 os.path.basename(members[0][1]))
+                if not entry:
+                    continue
+                status, message, _p, raw = self.attempt_decompression(entry, staging)
+                if status == 'success':
+                    self.reporter.success(message)
+                    self._move_into(staging, root)
+                    used = {p for _i, p in members}
+                    first_info = parse_split_name(os.path.basename(members[0][1]))
+                    base_lower = first_info[0].lower() if first_info else None
+                    for _i, p in members:
+                        try:
+                            if os.path.exists(p):
+                                os.remove(p)
+                        except OSError:
+                            pass
+                    # 同一组分卷的重复副本（例如 'xxx (1)' 这种下载重复）一起删掉
+                    if base_lower:
+                        for other in walk_files(root):
+                            if other in used:
+                                continue
+                            info2 = parse_split_name(os.path.basename(other))
+                            if info2 and info2[0].lower() == base_lower:
+                                try:
+                                    os.remove(other)
+                                except OSError:
+                                    pass
+                else:
+                    self.reporter.error(
+                        f"收尾拼合失败: {os.path.basename(members[0][1])}")
+                    self.note_failure(members[0][1], raw)
+            finally:
+                if shadow:
+                    shutil.rmtree(shadow, ignore_errors=True)
+                shutil.rmtree(staging, ignore_errors=True)
+        self._cleanup_output_tree(root)
 
     def process_single_file(self, file_path):
         local_start = len(self.failures)
@@ -1265,6 +1433,8 @@ class Engine:
                     else:
                         dest = target_root
                         self._move_into(staging, dest)
+                    if self.separate_folder:
+                        self._collapse_single_child(dest)
                     self.stats['ok'] += 1
                     self.stats['fail'] += fail
                     self.stats['outputs'].append(dest)
@@ -1360,6 +1530,21 @@ class Engine:
             self.reporter.task(i, self._total, os.path.basename(path))
             self._pct(0.0)
             self.process_single_file(path)
+        if self.recursive and not self._cancelled():
+            roots = []
+            if self.output_dir:
+                roots.append(self.output_dir)
+            else:
+                for out in self.stats['outputs']:
+                    p = out if os.path.isdir(out) else os.path.dirname(out)
+                    if p and p not in roots:
+                        roots.append(p)
+            for r in roots:
+                try:
+                    self.consolidate_output_tree(r)
+                except Exception as e:
+                    self.reporter.warn(f"收尾整理出错: {e}")
+
         self._pct(1.0)
         self.stats['failures'] = list(self.failures)
         if self.failures:
