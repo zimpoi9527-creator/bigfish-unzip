@@ -447,6 +447,61 @@ def looks_like_archive(path, seven):
                                             re.IGNORECASE))
 
 
+MEDIA_CONTAINER_HEADS = (
+    b"ftyp",                  # mp4 / mov / m4a
+    b"RIFF",                  # avi / wav / webp
+    b"\x89PNG",               # png
+    b"\xff\xd8\xff",           # jpeg
+    b"\x1a\x45\xdf\xa3",       # mkv / webm
+    b"OggS",                  # ogg
+    b"ID3",                   # mp3
+    b"FLV",
+    b"GIF8",
+    b"WAVE",
+    b"BM",
+)
+
+
+def could_be_disguised(path):
+    """看起来像"视频/图片伪装包"：文件较大且头部是常见媒体容器。
+
+    这类文件头里没有压缩魔数，7-Zip 也打不开，只能靠深扫描找后面的压缩数据。
+    """
+    try:
+        size = os.path.getsize(path)
+    except OSError:
+        return False
+    if size < 512 * 1024:
+        return False
+    ext = os.path.splitext(path)[1].lower()
+    if ext in NO_NESTED_EXTRACT_EXT and ext not in (".exe", ".com"):
+        return False
+    try:
+        with open(path, "rb") as f:
+            head = f.read(32)
+    except OSError:
+        return False
+    for sig in MEDIA_CONTAINER_HEADS:
+        idx = head.find(sig)
+        if 0 <= idx <= 12:
+            # 必须是"真的藏着压缩数据"才算伪装包；普通视频直接排除，
+            # 否则会被当成任务解压失败，再被隔离进 _failed_archives
+            return find_embedded_archive(path) is not None
+    return False
+
+
+def should_process_file(path, seven):
+    """这个文件值不值得处理（压缩包 / 分卷 / SFX / 媒体伪装包）。"""
+    ext = os.path.splitext(path)[1].lower()
+    if parse_split_name(os.path.basename(path)):
+        return True
+    if looks_like_archive(path, seven):
+        return True
+    if ext in (".exe", ".com"):
+        return False              # 普通 PE，不做深扫描（PyInstaller 等内部也有 ZIP）
+    return could_be_disguised(path)
+
+
 def build_shadow_dir(members, hint_dir, source_name):
     """用硬链接把分卷映射成 <base>.001/.002…，返回 (影子目录, 入口路径)。"""
     base = sanitize_base(os.path.splitext(source_name)[0])
@@ -1109,6 +1164,12 @@ class Engine:
                         self.reporter.debug(
                             f"识别出加密压缩包任务: {os.path.basename(f_path)}")
                         break
+                    # 媒体伪装包（视频/图片头 + 后面的压缩数据）：交给深扫描
+                    if password == "" and could_be_disguised(f_path):
+                        new_tasks.append({'type': 'single', 'path': f_path})
+                        self.reporter.debug(
+                            f"识别出疑似伪装包任务: {os.path.basename(f_path)}")
+                        break
                 except Exception:
                     continue
         return new_tasks
@@ -1519,7 +1580,7 @@ class Engine:
         for f in singles:
             if self._cancelled():
                 return
-            if not looks_like_archive(f, self.seven):
+            if not should_process_file(f, self.seven):
                 continue
             self.reporter.info(f"独立文件: {os.path.basename(f)}")
             self.process_single_file(f)
@@ -1532,8 +1593,7 @@ class Engine:
             if os.path.isfile(path):
                 # 单个文件也要先判断是不是压缩包：.exe 会被 7-Zip 识别成 PE 归档，
                 # 直接当压缩包解会拆出 .text/.rdata 等碎片，勾了"删除压缩包"还会把原文件删掉
-                if (not looks_like_archive(path, self.seven)
-                        and not parse_split_name(os.path.basename(path))):
+                if not should_process_file(path, self.seven):
                     self.reporter.info(
                         f"跳过非压缩包文件: {os.path.basename(path)}")
                     continue
@@ -1554,7 +1614,7 @@ class Engine:
                     seen.add(key)
                     units.append(members[0][1])
                 for f in singles:
-                    if not looks_like_archive(f, self.seven):
+                    if not should_process_file(f, self.seven):
                         continue
                     units.append(f)
         self._total = max(len(units), 1)
